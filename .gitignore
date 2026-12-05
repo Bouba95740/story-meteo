@@ -1,0 +1,6 @@
+# Secrets : ne jamais publier
+config.env
+jeton.txt
+# Divers
+__pycache__/
+launchd.log
