@@ -1,0 +1,70 @@
+name: Story météo
+
+on:
+  # GitHub programme en heure UTC. 8h30 à Paris = 7h30 UTC en hiver, 6h30 UTC en été.
+  # On lance aux deux horaires : le script ignore le passage trop tôt (avant 8h)
+  # et celui qui arrive après une story déjà publiée.
+  schedule:
+    - cron: "30 6 * * *"
+    - cron: "30 7 * * *"
+  # Bouton « Run workflow » pour tester à la main
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = n'affiche que la météo, publier = publie si pas déjà fait, forcer = republie"
+        type: choice
+        options: [test, publier, forcer]
+        default: test
+
+permissions:
+  contents: write
+
+concurrency: story-meteo
+
+jobs:
+  story:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Choisir l'image et publier la story
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IMAGE_BASE_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/images
+          MODE: ${{ github.event.inputs.mode || 'auto' }}
+        run: |
+          case "$MODE" in
+            test)    python story_meteo.py --dry-run ;;
+            publier) python story_meteo.py ;;
+            forcer)  python story_meteo.py --force ;;
+            *)       python story_meteo.py --pas-avant 8 ;;
+          esac
+
+      - name: Sauvegarder le jeton Instagram renouvelé
+        if: always() && hashFiles('jeton.txt') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            gh secret set IG_ACCESS_TOKEN < jeton.txt && echo "Secret IG_ACCESS_TOKEN mis à jour."
+          else
+            echo "::warning::Secret GH_PAT absent : le jeton Instagram n'a pas pu être enregistré."
+          fi
+          rm -f jeton.txt
+
+      # Garde l'historique et maintient le dépôt actif
+      # (GitHub met en pause les tâches planifiées d'un dépôt public inactif depuis 60 jours).
+      - name: Enregistrer l'historique
+        if: always()
+        run: |
+          git config user.name "story-meteo"
+          git config user.email "story-meteo@users.noreply.github.com"
+          for f in etat.json story_meteo.log; do [ -f "$f" ] && git add "$f"; done
+          if ! git diff --cached --quiet; then
+            git commit -m "Story météo $(TZ=Europe/Paris date +%F)"
+            git push
+          fi
