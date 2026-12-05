@@ -51,7 +51,11 @@ SEUIL_RAFALES_KMH = 50        # rafales max
 SEUIL_VENT_KMH = 30           # vent moyen max
 SEUIL_NUAGES_PCT = 50         # couverture nuageuse moyenne au-delà = nuages
 
-API_IG = "https://graph.instagram.com/v21.0"
+# Deux API possibles selon le type de jeton :
+# - connexion unifiée (jeton utilisateur système, n'expire jamais) -> graph.facebook.com
+# - connexion Instagram (jeton 60 jours, renouvelable)             -> graph.instagram.com
+API_HOTES = ["https://graph.facebook.com/v21.0", "https://graph.instagram.com/v21.0"]
+IG_USER_ID_DEFAUT = "17841400196592721"  # franck_en_roue_libre
 
 
 def maintenant():
@@ -147,40 +151,62 @@ def choisir_image(m):
 
 # ---------------------------------------------------------------- Instagram
 
-def jeton_a_jour(conf, etat):
-    """Le jeton longue durée Instagram expire après 60 jours : on le renouvelle chaque semaine.
-    Le nouveau jeton est écrit dans jeton.txt (fichier secret, jamais publié) ; dans GitHub
-    Actions, le workflow le recopie ensuite dans le secret IG_ACCESS_TOKEN."""
+def lire_jeton(conf):
     jeton = (JETON.read_text().strip() if JETON.exists() else "") or conf.get("IG_ACCESS_TOKEN")
     if not jeton:
         raise RuntimeError("IG_ACCESS_TOKEN manquant (secret GitHub ou config.env)")
-    dernier = etat.get("jeton_renouvele_le")
-    if not dernier or (maintenant().date() - dt.date.fromisoformat(dernier)).days >= 7:
+    return jeton
+
+
+def detecter_api(jeton, user_id):
+    """Trouve l'API qui accepte ce jeton et renvoie (hôte, nom du compte)."""
+    erreurs = []
+    for hote in API_HOTES:
         try:
-            r = http("https://graph.instagram.com/refresh_access_token?" + urllib.parse.urlencode(
-                {"grant_type": "ig_refresh_token", "access_token": jeton}))
-            jeton = r["access_token"]
-            JETON.write_text(jeton)
-            etat["jeton_renouvele_le"] = maintenant().date().isoformat()
-            ecrire_etat(etat)
-            log("Jeton Instagram renouvelé.")
-        except Exception as e:  # on continue avec l'ancien jeton, encore valide
-            log(f"Avertissement : renouvellement du jeton impossible ({e})")
+            r = http(f"{hote}/{user_id}?" + urllib.parse.urlencode(
+                {"fields": "id,username", "access_token": jeton}))
+            return hote, r.get("username", "?")
+        except RuntimeError as e:
+            erreurs.append(str(e))
+    raise RuntimeError("Jeton refusé par Instagram : " + " | ".join(erreurs))
+
+
+def renouveler_si_besoin(jeton, hote, etat):
+    """Seuls les jetons « connexion Instagram » (60 jours) se renouvellent ; on le fait chaque
+    semaine. Le nouveau jeton est écrit dans jeton.txt (secret, jamais publié) ; dans GitHub
+    Actions, le workflow le recopie dans le secret IG_ACCESS_TOKEN."""
+    if "graph.instagram.com" not in hote:
+        return jeton  # jeton utilisateur système : n'expire jamais
+    dernier = etat.get("jeton_renouvele_le")
+    if dernier and (maintenant().date() - dt.date.fromisoformat(dernier)).days < 7:
+        return jeton
+    try:
+        r = http("https://graph.instagram.com/refresh_access_token?" + urllib.parse.urlencode(
+            {"grant_type": "ig_refresh_token", "access_token": jeton}))
+        jeton = r["access_token"]
+        JETON.write_text(jeton)
+        etat["jeton_renouvele_le"] = maintenant().date().isoformat()
+        ecrire_etat(etat)
+        log("Jeton Instagram renouvelé.")
+    except Exception as e:  # on continue avec l'ancien jeton, encore valide
+        log(f"Avertissement : renouvellement du jeton impossible ({e})")
     return jeton
 
 
 def publier_story(conf, etat, url_image):
-    jeton = jeton_a_jour(conf, etat)
-    user_id = conf.get("IG_USER_ID") or "me"
+    jeton = lire_jeton(conf)
+    user_id = conf.get("IG_USER_ID") or IG_USER_ID_DEFAUT
+    hote, compte = detecter_api(jeton, user_id)
+    jeton = renouveler_si_besoin(jeton, hote, etat)
 
-    conteneur = http(f"{API_IG}/{user_id}/media", "POST", {
+    conteneur = http(f"{hote}/{user_id}/media", "POST", {
         "media_type": "STORIES",
         "image_url": url_image,
         "access_token": jeton,
     })["id"]
 
     for _ in range(30):  # attendre qu'Instagram ait traité l'image
-        statut = http(f"{API_IG}/{conteneur}?" + urllib.parse.urlencode(
+        statut = http(f"{hote}/{conteneur}?" + urllib.parse.urlencode(
             {"fields": "status_code", "access_token": jeton})).get("status_code")
         if statut == "FINISHED":
             break
@@ -188,11 +214,11 @@ def publier_story(conf, etat, url_image):
             raise RuntimeError("Instagram a refusé l'image (statut ERROR)")
         time.sleep(5)
 
-    r = http(f"{API_IG}/{user_id}/media_publish", "POST", {
+    r = http(f"{hote}/{user_id}/media_publish", "POST", {
         "creation_id": conteneur,
         "access_token": jeton,
     })
-    return r["id"]
+    return r["id"], compte
 
 
 # ---------------------------------------------------------------- Main
@@ -223,16 +249,19 @@ def main():
     log(f"Météo Frépillon {aujourdhui} : {m} -> image « {image} »")
 
     if args.dry_run:
+        if conf.get("IG_ACCESS_TOKEN") or JETON.exists():
+            hote, compte = detecter_api(lire_jeton(conf), conf.get("IG_USER_ID") or IG_USER_ID_DEFAUT)
+            log(f"Jeton OK : accès au compte @{compte} via {hote.split('/')[2]} (test, rien publié)")
         return
 
     base = conf.get("IMAGE_BASE_URL", "").rstrip("/")
     if not base:
         raise RuntimeError("IMAGE_BASE_URL manquant")
-    media_id = publier_story(conf, etat, f"{base}/{image}.jpg")
+    media_id, compte = publier_story(conf, etat, f"{base}/{image}.jpg")
     etat["derniere_publication"] = aujourdhui
     etat["derniere_image"] = image
     ecrire_etat(etat)
-    log(f"Story publiée (id {media_id}).")
+    log(f"Story publiée sur @{compte} (id {media_id}).")
 
 
 if __name__ == "__main__":
